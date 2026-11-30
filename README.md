@@ -74,7 +74,7 @@ The mod costs roughly 0.2-0.4 ms on the main thread, under 0.1 ms on the render 
 - A plant switches to instancing only after the game has streamed its model in, so for a few seconds after loading a save or entering a new area some of the game's own grass can show first.
 - Grass looks as glossy under car headlights as in vanilla; custom lighting is not part of this release.
 - Tested on 1.2.0.59, 1.2.0.43 and 1.0.8.0; other builds are untested.
-
+ 
 ## Build
 ```
 sudo apt install g++-mingw-w64-i686
