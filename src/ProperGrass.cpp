@@ -2,7 +2,7 @@
 // https://github.com/paulopatine/GTAIV.ProperGrass  (MIT License)
 // Target: GTAIV.exe 1.2.0.59 (Complete Edition). Loaded as an .asi plugin (FusionFix / Ultimate ASI Loader).
 // Build: i686-w64-mingw32-g++ -std=c++17 -O2 -mstackrealign -shared -static -s src/ProperGrass.cpp -o GTAIV.ProperGrass.asi (see build.sh)
-#define PROPERGRASS_VERSION "1.2.1"
+#define PROPERGRASS_VERSION "1.2.1-reffix"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d9.h>
@@ -683,7 +683,6 @@ struct VsPatch { IDirect3DVertexShader9* vs = nullptr; bool failed = false; };
 static std::unordered_map<IDirect3DVertexShader9*, VsPatch> g_vsCache;
 static std::unordered_map<IDirect3DVertexDeclaration9*, IDirect3DVertexDeclaration9*> g_declCache;
 
-static bool g_ownCtor;
 struct Batch { int bucket = -1; float dist = 0; float negT[4] = {0,0,0,0}; int failedDips = 0; int anyDip = 0; bool on = false; UINT count = 0; UINT byteOffset = 0; int model = -1; int draws = 0; bool failed = false; } g_batch;
 
 static IDirect3DVertexShader9* GetPatchedVS(IDirect3DVertexShader9* vs)
@@ -816,7 +815,7 @@ static bool EnsureDevice()
 // ---------------------------------------------------------------- frame packets
 struct Group { int model; uint32_t first; uint32_t count; };
 static int g_preCnt[4096]; static float g_fSum[4096];
-struct Packet { float samplePos[3] = {0,0,0}; std::vector<Group> groups; std::vector<float> data; };       // data: 16 floats / instance
+struct Packet { float samplePos[3] = {0,0,0}; std::vector<Group> groups; std::vector<float> data; LONG frame = 0; };       // data: 16 floats / instance
 static Packet g_packets[4];
 static volatile int g_goodDirPub = -1;
 static volatile LONG g_frameNo = 0;
@@ -968,7 +967,65 @@ static const float kIdentity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 // The game's entity draw command only uses 0x38 bytes, but ZMenu detours its constructor and writes a matrix up to +0x70:
 // keep a wide margin or that overflows the heap block.
 struct SampleDc { alignas(16) uint8_t mem[0x100] = {}; bool made = false; };
-static std::unordered_map<int, SampleDc*> g_samples;
+static SampleDc* volatile g_sampleArr[4096];   // written on the main thread only (MakeSample), read on the render thread
+
+// ---- per-frame model references -----------------------------------------------------------------------------------
+// The game's entity draw command constructor ends with gDrawListMgr.AddRefToModel(model): the draw list keeps the model
+// (and its drawable / shaders) alive until the render thread has executed that list, then releases it. Our instanced
+// draws run on the render thread for models whose game entities we suppressed, so nothing kept them alive: the streamer
+// could free a drawable while we drew it (crashes on 0xCDCDCDCD / garbage render states inside the batch). We now take
+// the same per-frame reference ourselves, and only on the main thread while the draw list is being built: calling the
+// constructor (and thus AddRefToModel) from the render thread raced with the main thread on the draw list's ref array.
+typedef void(__attribute__((thiscall)) * AddRefToModel_t)(void* mgr, int model);
+static AddRefToModel_t g_addRefToModel = nullptr;
+static void* g_drawListMgr = nullptr;
+static volatile LONG g_refFrame[4096];   // frame (packet) in which the model was referenced and may be drawn
+static void FindAddRefToModel()
+{
+    const uint8_t* p = (const uint8_t*)A(G.DcEntityCtor);
+    if (!G.DcEntityCtor || IsBadReadPtr(p, 0xC0)) { Log("draw-list model references: constructor not readable"); return; }
+    static const uint8_t pro[8] = { 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0xF1 };      // push esi; push edi; mov edi,[esp+0C]; mov esi,ecx
+    for (int i = 0; i + 11 <= 0xC0; i++) {
+        if (p[i] != 0x56 || p[i + 1] != 0xB9 || p[i + 6] != 0xE8) continue;                 // push esi; mov ecx, mgr; call AddRefToModel
+        uintptr_t mgr = *(const uint32_t*)(p + i + 2);
+        uintptr_t fn = (uintptr_t)(p + i + 11) + *(const int32_t*)(p + i + 7);
+        if (IsBadReadPtr((void*)mgr, 4) || IsBadReadPtr((void*)fn, 8) || memcmp((void*)fn, pro, sizeof pro) != 0) continue;
+        g_drawListMgr = (void*)mgr; g_addRefToModel = (AddRefToModel_t)fn;
+        Log("draw-list model references: mgr=%p AddRefToModel=%p", (void*)mgr, (void*)fn);
+        return;
+    }
+    Log("draw-list model references: NOT found - instanced models are not referenced per frame (old behaviour)");
+}
+static bool g_ownCtor;
+// b32 = entity alpha (LOD fade, sent to the shader as globalScalars.x) -> instanced grass is always fully opaque.
+// b33 = second globalScalars component, copied from fully visible real vegetation commands.
+static uint8_t g_ambB32 = 255, g_ambB33 = 254;
+static void MakeSample(int model)      // main thread only
+{
+    if (model < 0 || model >= 4096 || g_sampleArr[model]) return;
+    SampleDc* sd = new (_aligned_malloc(sizeof(SampleDc), 16)) SampleDc();
+    alignas(16) float m[16]; memcpy(m, kIdentity, sizeof m);
+    g_ownCtor = true;
+    ((DcEntityCtor_t)A(G.DcEntityCtor))(sd->mem, nullptr, model, g_ambB32, g_ambB33, 0, m, 0, 0);
+    g_ownCtor = false; sd->made = true;
+    MemoryBarrier();
+    g_sampleArr[model] = sd;
+}
+// Called from hGBuild (main thread, after the game built its G-buffer draw list, before our marker): reference every model
+// the render thread may draw for this packet. Models that are not resident right now are not referenced and not drawn.
+static void RefPacketModels(Packet& pk, const std::vector<int>& probe)
+{
+    if (!g_addRefToModel) return;
+    auto ref = [&](int m) {
+        if (m < 0 || m >= 4096 || g_refFrame[m] == pk.frame || !ModelResident(m)) return;
+        MakeSample(m);                                  // its constructor already adds this frame's reference
+        g_addRefToModel(g_drawListMgr, m);              // and this one is the per-frame reference proper
+        g_refFrame[m] = pk.frame;
+    };
+    for (const Group& g : pk.groups) if (g_mstate[g.model & 4095] == 1) ref(g.model & 4095);
+    for (int m : probe) ref(m);
+}
+static inline bool RefOk(const Packet* pk, int m) { return !g_addRefToModel || g_refFrame[m & 4095] == pk->frame; }
 
 static Packet* g_curPacket;               // set by the marker command (render thread)
 static LONG g_fbRuns = 0, g_fbSkip = 0;
@@ -982,7 +1039,6 @@ static float g_zeroInst[16] = {0};
 // Draws the sample entity of `model` (one attempt) with the instance buffer already uploaded; returns number of instanced draws.
 // b32 = entity alpha (LOD fade, sent to the shader as globalScalars.x) -> instanced grass is always fully opaque.
 // b33 = second globalScalars component, copied from fully visible real vegetation commands.
-static uint8_t g_ambB32 = 255, g_ambB33 = 254;
 static float g_goodDist = 4.0f; static long g_dbgAttempts = 0, g_dbgAnyDip = 0, g_dbgFailed = 0, g_dbgUploadFail = 0;
 // The game's drawable draw (vtable +0x20; one small wrapper per build, see the byte signatures below) walks the mesh list at drawable+0x40. A drawable
 // without that list (some props have no detail-level mesh list) makes the game read a null pointer. Returns false if the model would do that.
@@ -1004,9 +1060,12 @@ static int SampleAttempt(int model, int dirChoice, int bucket, float dist = 4.0f
 {
     if (model < 0 || model >= 4096) return 0;
     if (!DrawableDrawable(model)) return -2;
-    SampleDc*& sd = g_samples[model];
-    // mingw's operator new only guarantees 8-byte alignment, ignoring alignas(16); the game's entity code (and plugins hooking it, e.g. ZMenu) copy matrices with movaps
-    if (!sd) sd = new (_aligned_malloc(sizeof(SampleDc), 16)) SampleDc();
+    SampleDc* sd = g_sampleArr[model];
+    if (!sd && !g_addRefToModel) {      // fallback when the reference call was not found: old behaviour (built on the render thread)
+        // mingw's operator new only guarantees 8-byte alignment, ignoring alignas(16); the game's entity code (and plugins hooking it, e.g. ZMenu) copy matrices with movaps
+        sd = new (_aligned_malloc(sizeof(SampleDc), 16)) SampleDc(); g_sampleArr[model] = sd;
+    }
+    if (!sd) return 0;      // its command is built on the main thread together with the model's reference
     const float* camp = (const float*)A(G.CamPos);
     const float* rows = (const float*)A(G.CamRows());
     int axis = dirChoice >> 1; float sg = (dirChoice & 1) ? 1.f : -1.f;
@@ -1061,6 +1120,7 @@ static void RunGroups(Packet* pk, int bucket)
     for (size_t gi = 0; gi < pk->groups.size(); gi++) {
         const Group& g = pk->groups[gi];
         if (g_mstate[g.model & 4095] != 1) continue;
+        if (!RefOk(pk, g.model)) continue;      // not referenced for this frame (not resident when the list was built): do not touch it
         const uint8_t bit = (uint8_t)(1u << bucket); const bool lite = (g_emptyMask[g.model & 4095] & bit) && !(g_bucketMask[g.model & 4095] & bit);      // bucket known to hold no mesh of this model: cheap re-check only
         if (lite && g_goodDir >= 0) {      // only every 64th frame: uploading and drawing for a bucket the model has no meshes in is wasted work
             if (((g_renderFrame + g.model) & 63) != 0) continue;
@@ -1084,7 +1144,7 @@ static void RunGroups(Packet* pk, int bucket)
     }
     // 2) probe models still in the unknown state (a few per frame)
     static size_t rr = 0; std::vector<int> unknown;
-    { std::lock_guard<std::mutex> l(g_instMx); for (int m : g_seenModels) if (g_mstate[m] == 0) unknown.push_back(m); }
+    { std::lock_guard<std::mutex> l(g_instMx); for (int m : g_seenModels) if (g_mstate[m] == 0 && RefOk(pk, m)) unknown.push_back(m); }
     if (!unknown.empty()) {
         if (!UploadInstances(g_zeroInst, 1)) return;
         for (int k = 0; k < 4 && k < (int)unknown.size(); k++) {
@@ -1290,6 +1350,12 @@ static void __fastcall hGBuild(void* self)
     }
     Packet& pk = g_packets[f & 3];
     BuildPacket(pk);
+    pk.frame = f;
+    if (g_addRefToModel && cfg.enabled && g_mode == 0) {
+        std::vector<int> probe;
+        { std::lock_guard<std::mutex> l(g_instMx); for (int m : g_seenModels) if (g_mstate[m] == 0) probe.push_back(m); }
+        RefPacketModels(pk, probe);
+    }
     if (cfg.profile) { LONGLONG t2 = Qpc(); InterlockedExchangeAdd64(&g_tGameList, t1 - t0); InterlockedExchangeAdd64(&g_tPacket, t2 - t1); InterlockedIncrement(&g_nUpd); }
     if (cfg.debug && g_logFrames < 3 && !pk.groups.empty()) { Log("frame %ld: %zu groups, %zu instances (cand=%ld suppressed=%ld)", f, pk.groups.size(), pk.data.size() / 16, g_candCount, g_candSuppressed); g_logFrames++; }
     if (cfg.debug) {
@@ -1660,6 +1726,7 @@ static DWORD WINAPI InitThread(LPVOID)
     // raise the active-triangle capacity (must happen before the manager initialises)
     { DWORD old; BYTE* p = (BYTE*)A(G.TriCapImm); VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old); *(uint32_t*)p = (uint32_t)cfg.triCapacity; VirtualProtect(p, 4, old, &old); }
 
+    FindAddRefToModel();      // before the hooks go live: the first packets are already referenced
     if (cfg.grassMaterialFix && !G.v1080) InstallGrassCave();
     InstallGrassHooks();
     oCandAdd = (CandAddFn)MakeHook(A(G.CandidateAdd), G.lenCand, (void*)&hCandAdd);
